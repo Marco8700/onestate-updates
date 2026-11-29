@@ -1,4 +1,4 @@
-const PREFIX='onestate-v8-shell-',CACHE=PREFIX+'1';
+const PREFIX='onestate-v8-shell-',CACHE=PREFIX+'3-v9';
 const SHELL=['./index.html','./manifest.webmanifest','./app.js','./icon-192.png','./icon-512.png','./icon-maskable.png'];
 const URLS=SHELL.map(x=>new URL(x,self.registration.scope).href);
 self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(CACHE);await c.addAll(URLS.map(url=>new Request(url,{cache:'reload'})));await self.skipWaiting()})()));
