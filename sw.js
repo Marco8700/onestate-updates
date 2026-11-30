@@ -1,4 +1,4 @@
-const PREFIX='onestate-v8-shell-',CACHE=PREFIX+'ha-v2.2-audio-20261130';
+const PREFIX='onestate-v8-shell-',CACHE=PREFIX+'ha-v2.3-smart-all-20261130';
 const SHELL=['./index.html','./manifest.webmanifest','./app.js','./icon-192.png','./icon-512.png','./icon-maskable.png'];
 const URLS=SHELL.map(x=>new URL(x,self.registration.scope).href);
 self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(CACHE);await c.addAll(URLS.map(url=>new Request(url,{cache:'reload'})));try{await c.add(new Request(new URL("./academy-music.mp3",self.registration.scope),{cache:"reload"}))}catch{}await self.skipWaiting()})()));
