@@ -1,4 +1,4 @@
-const PREFIX='onestate-v8-shell-',CACHE=PREFIX+'11-academy';
+const PREFIX='onestate-v8-shell-',CACHE=PREFIX+'v1-motion-audio-dictionary-20261130';
 const SHELL=['./index.html','./manifest.webmanifest','./app.js','./icon-192.png','./icon-512.png','./icon-maskable.png'];
 const URLS=SHELL.map(x=>new URL(x,self.registration.scope).href);
 self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(CACHE);await c.addAll(URLS.map(url=>new Request(url,{cache:'reload'})));await self.skipWaiting()})()));
