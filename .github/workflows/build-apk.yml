@@ -62,7 +62,7 @@ jobs:
               s = app.read_text()
               s = s.replace("if('serviceWorker' in navigator", "if(!window.Capacitor?.isNativePlatform?.() && 'serviceWorker' in navigator")
               app.write_text(s)
-          app_id = 'com.helperacademy.' + edition.lower()
+          app_id = 'com.helperacademy.player' if edition == 'PUBLIC' else 'com.helperacademy.admin'
           app_name = 'HELPER ACADEMY' if edition == 'PUBLIC' else 'ACADEMY ADMIN'
           config = {'appId': app_id, 'appName': app_name, 'webDir': 'www', 'server': {'hostname': 'localhost', 'androidScheme': 'https'}}
           (project / 'capacitor.config.json').write_text(json.dumps(config))
