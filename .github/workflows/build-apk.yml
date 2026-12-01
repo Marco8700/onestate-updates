@@ -62,11 +62,36 @@ jobs:
               s = app.read_text()
               s = s.replace("if('serviceWorker' in navigator", "if(!window.Capacitor?.isNativePlatform?.() && 'serviceWorker' in navigator")
               app.write_text(s)
+          # Patch only the bundled HTML; repository/PWA files and vault data remain unchanged.
+          index = web / 'index.html'
+          html = index.read_text()
+          start = '// Browser back, forward and edge gesture. A native back and a touch event must not both pop.'
+          end = "paint();draw();route('home');"
+          native_js = "// Native APK navigation: Android owns back gestures; keep a logical page stack.\nconst haNativeRoute=route;\nlet haNativePages=[{key:'home',y:0}],haNativeLastBack=0;\nroute=function(k){\n if(k==='ai')k='guided';if(k==='quiz')k='academy';if(k==='narrator')k='sound';\n let current=haNativePages[haNativePages.length-1];current.y=window.scrollY||0;\n haNativeRoute(k);\n if(k==='home')haNativePages=[{key:'home',y:0}];\n else if(k!==current.key)haNativePages.push({key:k,y:0});\n};setMode=route;\nwindow.helperNativeBack=function(){\n let now=Date.now();if(now-haNativeLastBack<220)return true;haNativeLastBack=now;\n let dialogs=document.querySelectorAll('dialog[open]');\n if(dialogs.length){dialogs[dialogs.length-1].close();return true;}\n if(haNativePages.length>1){haNativePages.pop();let prev=haNativePages[haNativePages.length-1];haNativeRoute(prev.key);requestAnimationFrame(()=>window.scrollTo(0,prev.y));return true;}\n // At the home screen stay in the app; do not finish the Android activity.\n return true;\n};\nif(window.parent!==window)window.addEventListener('message',e=>{\n if(e.source===window.parent&&e.data?.type==='helperNativeBack')window.helperNativeBack();\n});\n\n"
+          outer_js = "window.helperNativeBack=function(){\n let dialogs=document.querySelectorAll('dialog[open]');\n if(dialogs.length){dialogs[dialogs.length-1].close();return true;}\n if(!$('workspace').hidden)$('app').contentWindow.postMessage({type:'helperNativeBack'},'*');\n return true;\n};\n"
+          if edition == 'PUBLIC':
+              a = html.index(start)
+              b = html.index(end, a)
+              html = html[:a] + native_js + html[b:]
+          else:
+              import base64, re
+              match = re.search(r'"setup"\s*:\s*"([A-Za-z0-9+/=]+)"', html)
+              assert match, 'Admin template missing'
+              template = base64.b64decode(match[1]).decode()
+              assert start in template and end in template, 'Admin navigation markers missing'
+              anchor = "$('app').srcdoc=h.replace("
+              assert html.count(anchor) == 1, 'Admin rendering marker changed'
+              injection = 'let haNativeA=h.indexOf('+json.dumps(start)+'),haNativeB=h.indexOf('+json.dumps(end)+',haNativeA);if(haNativeA>=0&&haNativeB>haNativeA)h=h.slice(0,haNativeA)+'+json.dumps(native_js)+'+h.slice(haNativeB);'
+              html = html.replace(anchor, injection + anchor, 1)
+              anchor2 = 'function accountName(k)'
+              assert html.count(anchor2) == 1
+              html = html.replace(anchor2, outer_js + anchor2, 1)
+          index.write_text(html)
           app_id = 'com.helperacademy.player' if edition == 'PUBLIC' else 'com.helperacademy.admin'
           app_name = 'HELPER ACADEMY' if edition == 'PUBLIC' else 'ACADEMY ADMIN'
           config = {'appId': app_id, 'appName': app_name, 'webDir': 'www', 'server': {'hostname': 'localhost', 'androidScheme': 'https'}}
           (project / 'capacitor.config.json').write_text(json.dumps(config))
-          package = {'name': 'helper-academy-' + edition.lower(), 'version': '9.0.0', 'private': True, 'dependencies': {'@capacitor/core': '8.6.3', '@capacitor/android': '8.6.3'}, 'devDependencies': {'@capacitor/cli': '8.6.3'}}
+          package = {'name': 'helper-academy-' + edition.lower(), 'version': '9.1.0', 'private': True, 'dependencies': {'@capacitor/core': '8.6.3', '@capacitor/android': '8.6.3'}, 'devDependencies': {'@capacitor/cli': '8.6.3'}}
           (project / 'package.json').write_text(json.dumps(package))
           PY
       - name: Generate Android project
@@ -75,6 +100,25 @@ jobs:
           npm install --no-audit --no-fund
           npx cap add android
           npx cap sync android
+      - name: Enable immersive status bar and native back navigation
+        working-directory: .apk-build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, re
+          package = json.loads(Path('capacitor.config.json').read_text())['appId']
+          activity = Path('android/app/src/main/java') / Path(*package.split('.')) / 'MainActivity.java'
+          assert activity.is_file(), 'Generated Android activity not found'
+          source = 'package PACKAGE_NAME;\n\nimport android.os.Bundle;\nimport androidx.activity.OnBackPressedCallback;\nimport androidx.core.view.WindowCompat;\nimport androidx.core.view.WindowInsetsCompat;\nimport androidx.core.view.WindowInsetsControllerCompat;\nimport com.getcapacitor.BridgeActivity;\n\npublic class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {\n            @Override\n            public void handleOnBackPressed() {\n                // Always consume Android back, even while the local page is loading.\n                if (getBridge() != null && getBridge().getWebView() != null) {\n                    getBridge().getWebView().evaluateJavascript(\n                        "if(typeof window.helperNativeBack===\'function\'){window.helperNativeBack();}", null);\n                }\n            }\n        });\n        hideStatusBar();\n    }\n\n    private void hideStatusBar() {\n        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(\n            getWindow(), getWindow().getDecorView());\n        controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);\n        // Hide only the status bar; keep Android navigation buttons available.\n        controller.hide(WindowInsetsCompat.Type.statusBars());\n    }\n\n    @Override\n    public void onResume() {\n        super.onResume();\n        hideStatusBar();\n    }\n\n    @Override\n    public void onWindowFocusChanged(boolean hasFocus) {\n        super.onWindowFocusChanged(hasFocus);\n        if (hasFocus) hideStatusBar();\n    }\n}\n'
+          activity.write_text(source.replace('PACKAGE_NAME', package))
+          gradle = Path('android/app/build.gradle')
+          s = gradle.read_text()
+          s, n = re.subn(r'(?m)^(\s*versionCode\s+)\d+', r'\g<1>2', s, count=1)
+          assert n == 1
+          s, n = re.subn(r'(?m)^(\s*versionName\s+)["\'][^"\']+["\']', r'\g<1>"9.1"', s, count=1)
+          assert n == 1
+          gradle.write_text(s)
+          PY
       - name: Apply original launcher icon
         working-directory: .apk-build
         run: |
@@ -105,11 +149,11 @@ jobs:
       - name: Collect APK and verify signature
         run: |
           mkdir -p output
-          cp .apk-build/android/app/build/outputs/apk/debug/app-debug.apk "output/HELPER_ACADEMY_V9_${EDITION}.apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "output/HELPER_ACADEMY_V9_${EDITION}.apk"
+          cp .apk-build/android/app/build/outputs/apk/debug/app-debug.apk "output/HELPER_ACADEMY_V9_1_${EDITION}.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "output/HELPER_ACADEMY_V9_1_${EDITION}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: HELPER_ACADEMY_V9_${{ inputs.edition }}_APK
+          name: HELPER_ACADEMY_V9_1_${{ inputs.edition }}_APK
           path: output/*.apk
           if-no-files-found: error
           retention-days: 7
