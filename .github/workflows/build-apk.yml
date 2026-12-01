@@ -1,0 +1,115 @@
+name: Build HELPER ACADEMY APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: 'Choose the edition matching this repository'
+        type: choice
+        options:
+          - PUBLIC
+          - ADMIN
+        default: PUBLIC
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      EDITION: ${{ inputs.edition }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify preinstalled Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --version
+          ls "$ANDROID_HOME/platforms"
+      - name: Prepare local web assets and Capacitor project
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, shutil, json
+          root = pathlib.Path.cwd()
+          edition = os.environ['EDITION']
+          assert edition in ('PUBLIC', 'ADMIN')
+          manifest = json.loads((root / 'manifest.webmanifest').read_text())
+          is_admin = 'ADMIN' in manifest.get('name', '').upper()
+          if is_admin != (edition == 'ADMIN'):
+              raise SystemExit('Selected edition does not match manifest.webmanifest')
+          project = root / '.apk-build'
+          web = project / 'www'
+          web.mkdir(parents=True, exist_ok=True)
+          allowed = {'.html', '.js', '.css', '.json', '.webmanifest', '.png', '.webp', '.jpg', '.jpeg', '.svg', '.ico', '.mp3', '.ogg', '.wav', '.woff', '.woff2', '.ttf', '.mp4'}
+          for f in root.iterdir():
+              if f.is_file() and f.suffix.lower() in allowed and not f.name.startswith('.') and f.name not in ('package.json', 'package-lock.json', 'capacitor.config.json'):
+                  shutil.copy2(f, web / f.name)
+          assert (web / 'index.html').is_file() and (web / 'icon-512.png').is_file()
+          # Native packages already contain their assets; do not install the PWA cache.
+          app = web / 'app.js'
+          if app.exists():
+              s = app.read_text()
+              s = s.replace("if('serviceWorker' in navigator", "if(!window.Capacitor?.isNativePlatform?.() && 'serviceWorker' in navigator")
+              app.write_text(s)
+          app_id = 'com.helperacademy.' + edition.lower()
+          app_name = 'HELPER ACADEMY' if edition == 'PUBLIC' else 'ACADEMY ADMIN'
+          config = {'appId': app_id, 'appName': app_name, 'webDir': 'www', 'server': {'hostname': 'localhost', 'androidScheme': 'https'}}
+          (project / 'capacitor.config.json').write_text(json.dumps(config))
+          package = {'name': 'helper-academy-' + edition.lower(), 'version': '9.0.0', 'private': True, 'dependencies': {'@capacitor/core': '8.6.3', '@capacitor/android': '8.6.3'}, 'devDependencies': {'@capacitor/cli': '8.6.3'}}
+          (project / 'package.json').write_text(json.dumps(package))
+          PY
+      - name: Generate Android project
+        working-directory: .apk-build
+        run: |
+          npm install --no-audit --no-fund
+          npx cap add android
+          npx cap sync android
+      - name: Apply original launcher icon
+        working-directory: .apk-build
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-venv"
+          "$RUNNER_TEMP/icon-venv/bin/python" -m pip install Pillow
+          "$RUNNER_TEMP/icon-venv/bin/python" - <<'PY'
+          from PIL import Image, ImageOps
+          from pathlib import Path
+          image = Image.open('www/icon-512.png').convert('RGBA')
+          for f in Path('android/app/src/main/res').glob('mipmap*/*.png'):
+              if f.stem not in ('ic_launcher', 'ic_launcher_round', 'ic_launcher_foreground'):
+                  continue
+              with Image.open(f) as old:
+                  size = old.size
+              if f.stem == 'ic_launcher_foreground':
+                  fg = Image.new('RGBA', size, (0,0,0,0))
+                  inner = ImageOps.contain(image, tuple(max(1, int(n*.62)) for n in size))
+                  fg.paste(inner, ((size[0]-inner.width)//2,(size[1]-inner.height)//2), inner)
+                  fg.save(f)
+              else:
+                  ImageOps.fit(image, size).save(f)
+          PY
+      - name: Build signed debug APK for testing
+        working-directory: .apk-build/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+      - name: Collect APK and verify signature
+        run: |
+          mkdir -p output
+          cp .apk-build/android/app/build/outputs/apk/debug/app-debug.apk "output/HELPER_ACADEMY_V9_${EDITION}.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "output/HELPER_ACADEMY_V9_${EDITION}.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HELPER_ACADEMY_V9_${{ inputs.edition }}_APK
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 7
