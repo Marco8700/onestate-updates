@@ -8,21 +8,37 @@ on:
         type: choice
         options:
           - PUBLIC
-          - ADMIN
         default: PUBLIC
         required: true
+      version:
+        description: 'Version matching release tag vX.Y.Z'
+        type: string
+        default: '9.4.3'
+        required: true
+      publish:
+        description: 'Publish signed APK to update channel (after testing)'
+        type: boolean
+        default: false
+      notes:
+        description: 'Release notes'
+        type: string
+        default: 'Helper Academy update'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       EDITION: ${{ inputs.edition }}
+      APP_VERSION: ${{ inputs.version }}
+      REPO_PRIVATE: ${{ github.event.repository.private }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -30,6 +46,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Require permanent signing key
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$APK_KEYSTORE_BASE64" ] || [ -z "$APK_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Set APK_KEYSTORE_BASE64 and APK_KEYSTORE_PASSWORD in repository Actions secrets."
+            exit 1
+          fi
       - name: Verify preinstalled Android SDK
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
@@ -40,20 +65,24 @@ jobs:
       - name: Prepare local web assets and Capacitor project
         run: |
           python3 - <<'PY'
-          import os, pathlib, shutil, json
+          import os, pathlib, shutil, json, re
           root = pathlib.Path.cwd()
+          forbidden = [p for p in root.rglob('*') if p.is_file() and '.git' not in p.parts and re.search(r'(?i)keystore|\.p12$|\.jks$|signing.key', p.name) and not p.name.endswith('.yml')]
+          assert not forbidden, 'Remove signing key files from repository working tree; keep signing secrets in Actions only.'
           edition = os.environ['EDITION']
-          assert edition in ('PUBLIC', 'ADMIN')
+          assert edition == 'PUBLIC'
+          assert re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}', os.environ['APP_VERSION']), 'Use a numeric version such as 9.2.0'
+          assert os.environ['REPO_PRIVATE'] == 'false', 'PUBLIC release repository must be public'
           manifest = json.loads((root / 'manifest.webmanifest').read_text())
-          is_admin = 'ADMIN' in manifest.get('name', '').upper()
-          if is_admin != (edition == 'ADMIN'):
-              raise SystemExit('Selected edition does not match manifest.webmanifest')
+          name = manifest.get('name', '').upper()
+          actual = 'EDITOR' if 'EDITOR' in name else 'ADMIN' if 'ADMIN' in name else 'PUBLIC'
+          assert actual == edition, 'Selected edition does not match manifest.webmanifest'
           project = root / '.apk-build'
           web = project / 'www'
           web.mkdir(parents=True, exist_ok=True)
           allowed = {'.html', '.js', '.css', '.json', '.webmanifest', '.png', '.webp', '.jpg', '.jpeg', '.svg', '.ico', '.mp3', '.ogg', '.wav', '.woff', '.woff2', '.ttf', '.mp4'}
           for f in root.iterdir():
-              if f.is_file() and f.suffix.lower() in allowed and not f.name.startswith('.') and f.name not in ('package.json', 'package-lock.json', 'capacitor.config.json'):
+              if f.is_file() and (f.name in {'index.html','app.js','sw.js','manifest.webmanifest','ocr.html','academy-ai-worker.js','academy-music.mp3','icon-192.png','icon-512.png','icon-maskable.png'} or re.fullmatch(r'v4-[a-zA-Z0-9_-]+\.webp',f.name)):
                   shutil.copy2(f, web / f.name)
           assert (web / 'index.html').is_file() and (web / 'icon-512.png').is_file()
           # Native packages already contain their assets; do not install the PWA cache.
@@ -69,29 +98,18 @@ jobs:
           end = "paint();draw();route('home');"
           native_js = "// Native APK navigation: Android owns back gestures; keep a logical page stack.\nconst haNativeRoute=route;\nlet haNativePages=[{key:'home',y:0}],haNativeLastBack=0;\nroute=function(k){\n if(k==='ai')k='guided';if(k==='quiz')k='academy';if(k==='narrator')k='sound';\n let current=haNativePages[haNativePages.length-1];current.y=window.scrollY||0;\n haNativeRoute(k);\n if(k==='home')haNativePages=[{key:'home',y:0}];\n else if(k!==current.key)haNativePages.push({key:k,y:0});\n};setMode=route;\nwindow.helperNativeBack=function(){\n let now=Date.now();if(now-haNativeLastBack<220)return true;haNativeLastBack=now;\n let dialogs=document.querySelectorAll('dialog[open]');\n if(dialogs.length){dialogs[dialogs.length-1].close();return true;}\n if(haNativePages.length>1){haNativePages.pop();let prev=haNativePages[haNativePages.length-1];haNativeRoute(prev.key);requestAnimationFrame(()=>window.scrollTo(0,prev.y));return true;}\n // At the home screen stay in the app; do not finish the Android activity.\n return true;\n};\nif(window.parent!==window)window.addEventListener('message',e=>{\n if(e.source===window.parent&&e.data?.type==='helperNativeBack')window.helperNativeBack();\n});\n\n"
           outer_js = "window.helperNativeBack=function(){\n let dialogs=document.querySelectorAll('dialog[open]');\n if(dialogs.length){dialogs[dialogs.length-1].close();return true;}\n if(!$('workspace').hidden)$('app').contentWindow.postMessage({type:'helperNativeBack'},'*');\n return true;\n};\n"
-          if edition == 'PUBLIC':
-              a = html.index(start)
-              b = html.index(end, a)
-              html = html[:a] + native_js + html[b:]
-          else:
-              import base64, re
-              match = re.search(r'"setup"\s*:\s*"([A-Za-z0-9+/=]+)"', html)
-              assert match, 'Admin template missing'
-              template = base64.b64decode(match[1]).decode()
-              assert start in template and end in template, 'Admin navigation markers missing'
-              anchor = "$('app').srcdoc=h.replace("
-              assert html.count(anchor) == 1, 'Admin rendering marker changed'
-              injection = 'let haNativeA=h.indexOf('+json.dumps(start)+'),haNativeB=h.indexOf('+json.dumps(end)+',haNativeA);if(haNativeA>=0&&haNativeB>haNativeA)h=h.slice(0,haNativeA)+'+json.dumps(native_js)+'+h.slice(haNativeB);'
-              html = html.replace(anchor, injection + anchor, 1)
-              anchor2 = 'function accountName(k)'
-              assert html.count(anchor2) == 1
-              html = html.replace(anchor2, outer_js + anchor2, 1)
+          a = html.index(start)
+          b = html.index(end, a)
+          html = html[:a] + native_js + html[b:]
+          button = '<button type="button" onclick="window.HelperUpdates&amp;&amp;window.HelperUpdates.check()">البحث عن تحديث • '+os.environ['APP_VERSION']+'</button>'
+          assert html.count('<button id="reloadApp"') == 1, 'Missing update button anchor'
+          html=html.replace('<button id="reloadApp"',button+'<button id="reloadApp"',1)
           index.write_text(html)
-          app_id = 'com.helperacademy.player' if edition == 'PUBLIC' else 'com.helperacademy.admin'
-          app_name = 'HELPER ACADEMY' if edition == 'PUBLIC' else 'ACADEMY ADMIN'
+          app_id = {'PUBLIC':'com.helperacademy.player','ADMIN':'com.helperacademy.owner','EDITOR':'com.helperacademy.editor'}[edition]
+          app_name = {'PUBLIC':'HELPER ACADEMY','ADMIN':'ACADEMY OWNER','EDITOR':'ACADEMY EDITOR'}[edition]
           config = {'appId': app_id, 'appName': app_name, 'webDir': 'www', 'server': {'hostname': 'localhost', 'androidScheme': 'https'}}
           (project / 'capacitor.config.json').write_text(json.dumps(config))
-          package = {'name': 'helper-academy-' + edition.lower(), 'version': '9.1.0', 'private': True, 'dependencies': {'@capacitor/core': '8.6.3', '@capacitor/android': '8.6.3'}, 'devDependencies': {'@capacitor/cli': '8.6.3'}}
+          package = {'name': 'helper-academy-' + edition.lower(), 'version': os.environ['APP_VERSION'], 'private': True, 'dependencies': {'@capacitor/core': '8.6.3', '@capacitor/android': '8.6.3'}, 'devDependencies': {'@capacitor/cli': '8.6.3'}}
           (project / 'package.json').write_text(json.dumps(package))
           PY
       - name: Generate Android project
@@ -105,19 +123,33 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import json, re
+          import json, re, os
           package = json.loads(Path('capacitor.config.json').read_text())['appId']
           activity = Path('android/app/src/main/java') / Path(*package.split('.')) / 'MainActivity.java'
           assert activity.is_file(), 'Generated Android activity not found'
-          source = 'package PACKAGE_NAME;\n\nimport android.os.Bundle;\nimport androidx.activity.OnBackPressedCallback;\nimport androidx.core.view.WindowCompat;\nimport androidx.core.view.WindowInsetsCompat;\nimport androidx.core.view.WindowInsetsControllerCompat;\nimport com.getcapacitor.BridgeActivity;\n\npublic class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {\n            @Override\n            public void handleOnBackPressed() {\n                // Always consume Android back, even while the local page is loading.\n                if (getBridge() != null && getBridge().getWebView() != null) {\n                    getBridge().getWebView().evaluateJavascript(\n                        "if(typeof window.helperNativeBack===\'function\'){window.helperNativeBack();}", null);\n                }\n            }\n        });\n        hideStatusBar();\n    }\n\n    private void hideStatusBar() {\n        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(\n            getWindow(), getWindow().getDecorView());\n        controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);\n        // Hide only the status bar; keep Android navigation buttons available.\n        controller.hide(WindowInsetsCompat.Type.statusBars());\n    }\n\n    @Override\n    public void onResume() {\n        super.onResume();\n        hideStatusBar();\n    }\n\n    @Override\n    public void onWindowFocusChanged(boolean hasFocus) {\n        super.onWindowFocusChanged(hasFocus);\n        if (hasFocus) hideStatusBar();\n    }\n}\n'
-          activity.write_text(source.replace('PACKAGE_NAME', package))
-          gradle = Path('android/app/build.gradle')
-          s = gradle.read_text()
-          s, n = re.subn(r'(?m)^(\s*versionCode\s+)\d+', r'\g<1>2', s, count=1)
-          assert n == 1
-          s, n = re.subn(r'(?m)^(\s*versionName\s+)["\'][^"\']+["\']', r'\g<1>"9.1"', s, count=1)
-          assert n == 1
+          version = os.environ['APP_VERSION']
+          a,b,c=map(int,version.split('.'))
+          vc=a*10000+b*100+c
+          assert vc>0
+          repo = 'Marco8700/onestate-updates'
+          assert not repo or re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+          asset='HELPER_ACADEMY_'+os.environ['EDITION']+'.apk'
+          source = 'package PACKAGE_NAME;\n\nimport android.app.AlertDialog;\nimport android.app.ProgressDialog;\nimport android.content.Intent;\nimport android.content.pm.PackageInfo;\nimport android.content.pm.PackageManager;\nimport android.net.Uri;\nimport android.os.Bundle;\nimport android.os.Build;\nimport android.provider.Settings;\nimport android.webkit.JavascriptInterface;\nimport android.widget.Toast;\nimport androidx.activity.OnBackPressedCallback;\nimport androidx.core.content.FileProvider;\nimport androidx.core.view.WindowCompat;\nimport androidx.core.view.WindowInsetsCompat;\nimport androidx.core.view.WindowInsetsControllerCompat;\nimport com.getcapacitor.BridgeActivity;\nimport java.io.*;\nimport java.net.URL;\nimport javax.net.ssl.HttpsURLConnection;\nimport java.nio.charset.StandardCharsets;\nimport java.security.MessageDigest;\nimport java.util.Arrays;\nimport org.json.*;\n\npublic class MainActivity extends BridgeActivity {\n    private static final String REPO = "UPDATE_REPO";\n    private static final String ASSET = "UPDATE_ASSET";\n    private static final int VERSION = VERSION_CODE;\n    private static final int SAVE_FILE = 921, INSTALL_PERMISSION = 922;\n    private String pendingSave;\n    private File pendingApk;\n    private boolean checking = false, downloading = false;\n    private long lastAutomaticCheck = -900000L;\n\n    @Override public void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {\n            @Override public void handleOnBackPressed() {\n                if (getBridge()!=null && getBridge().getWebView()!=null)\n                    getBridge().getWebView().evaluateJavascript("if(typeof window.helperNativeBack===\'function\'){window.helperNativeBack();}", null);\n            }\n        });\n        if (getBridge()!=null && getBridge().getWebView()!=null) {\n            getBridge().getWebView().addJavascriptInterface(new Object(){\n                @JavascriptInterface public void check(){runOnUiThread(()->checkUpdates(true));}\n            },"HelperUpdates");\n            getBridge().getWebView().addJavascriptInterface(new Object(){\n                @JavascriptInterface public void save(String data,String name){\n                    if(data==null||data.length()>80000000)return;\n                    runOnUiThread(()->saveDocument(data,name));\n                }\n            },"HelperFiles");\n        }\n        hideStatusBar();\n        \n    }\n    private void hideStatusBar(){\n        WindowInsetsControllerCompat c=WindowCompat.getInsetsController(getWindow(),getWindow().getDecorView());\n        c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);\n        c.hide(WindowInsetsCompat.Type.statusBars());\n    }\n    @Override public void onResume(){super.onResume();hideStatusBar();getWindow().getDecorView().postDelayed(()->{if(active() && hasWindowFocus())checkUpdates(false);},2000);}\n    @Override public void onWindowFocusChanged(boolean hasFocus){super.onWindowFocusChanged(hasFocus);if(hasFocus){hideStatusBar();getWindow().getDecorView().postDelayed(()->{if(active() && hasWindowFocus())checkUpdates(false);},2000);}}\n    private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}\n    private boolean active(){return !isFinishing()&&!isDestroyed();}\n    private void saveDocument(String data,String name){\n        if(pendingSave!=null){toast("توجد عملية حفظ جارية.");return;}\n        pendingSave=data;\n        Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("application/json");\n        i.putExtra(Intent.EXTRA_TITLE,(name==null?"HELPER_BACKUP.json":name.replaceAll("[/\\\\\\\\]","_")));\n        try{startActivityForResult(i,SAVE_FILE);}catch(Exception e){pendingSave=null;toast("تعذر فتح نافذة حفظ الملف.");}\n    }\n    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){\n        super.onActivityResult(requestCode,resultCode,data);\n        if(requestCode==SAVE_FILE){String value=pendingSave;pendingSave=null;if(resultCode==RESULT_OK&&data!=null&&data.getData()!=null&&value!=null){Uri uri=data.getData();new Thread(()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"w")){if(out==null)throw new IOException();out.write(value.getBytes(StandardCharsets.UTF_8));runOnUiThread(()->toast("تم حفظ الملف المشفر."));}catch(Exception e){runOnUiThread(()->toast("تعذر حفظ الملف."));}}).start();}}\n        if(requestCode==INSTALL_PERMISSION&&pendingApk!=null){if(Build.VERSION.SDK_INT<26||getPackageManager().canRequestPackageInstalls())install(pendingApk);else toast("لم يُسمح بالتثبيت؛ يمكنك المحاولة لاحقًا.");}\n    }\n    private static int versionCode(String tag){\n        if(!tag.matches("v?[0-9]{1,3}\\\\.[0-9]{1,2}\\\\.[0-9]{1,2}"))return -1;\n        String[] parts=tag.replaceFirst("^v","").split("\\\\.");\n        return Integer.parseInt(parts[0])*10000+Integer.parseInt(parts[1])*100+Integer.parseInt(parts[2]);\n    }\n    private static HttpsURLConnection connect(String address)throws Exception{\n        HttpsURLConnection c=(HttpsURLConnection)new URL(address).openConnection();c.setConnectTimeout(15000);c.setReadTimeout(30000);c.setRequestProperty("User-Agent","HelperAcademy-Android");return c;\n    }\n    private void checkUpdates(boolean manual){\n        if(REPO.isEmpty()){if(manual)toast("هذه النسخة خاصة. اطلب التحديث الموقع من المالك.");return;}\n        if(checking||downloading||!active())return;\n        long now=android.os.SystemClock.elapsedRealtime();\n        if(!manual && now-lastAutomaticCheck<900000L)return;\n        lastAutomaticCheck=now;checking=true;\n        new Thread(()->{try{\n            HttpsURLConnection c=connect("https://api.github.com/repos/"+REPO+"/releases/latest");c.setRequestProperty("Accept","application/vnd.github+json");\n            int status=c.getResponseCode();if(status==404){c.disconnect();runOnUiThread(()->{checking=false;if(manual)toast("لا يوجد إصدار منشور متاح حاليًا.");});return;}\n            if(status!=200)throw new IOException("HTTP "+status);\n            ByteArrayOutputStream buf=new ByteArrayOutputStream();try(InputStream in=c.getInputStream()){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1){if(buf.size()+n>1000000)throw new IOException();buf.write(b,0,n);}}finally{c.disconnect();}\n            JSONObject release=new JSONObject(buf.toString("UTF-8"));String tag=release.getString("tag_name");int code=versionCode(tag);\n            if(code<0)throw new IOException("invalid version");\n            if(code<=VERSION){runOnUiThread(()->{checking=false;if(manual)toast("أنت تستخدم أحدث إصدار منشور.");});return;}\n            JSONArray assets=release.getJSONArray("assets");JSONObject asset=null;for(int j=0;j<assets.length();j++){JSONObject a=assets.getJSONObject(j);if(ASSET.equals(a.optString("name"))){asset=a;break;}}\n            if(asset==null)throw new IOException("asset");\n            String link=asset.getString("browser_download_url"),digest=asset.optString("digest","");long size=asset.getLong("size");\n            if(!link.equals("https://github.com/"+REPO+"/releases/download/"+tag+"/"+ASSET)||!digest.matches("sha256:[a-fA-F0-9]{64}")||size<=0||size>200000000)throw new IOException("invalid asset");\n            String notes=release.optString("body","");if(notes.length()>1200)notes=notes.substring(0,1200)+"…";\n            final String details=notes;\n            runOnUiThread(()->{checking=false;if(!active())return;new AlertDialog.Builder(this).setTitle("يتوفر تحديث "+tag).setMessage("الحجم: "+String.format(java.util.Locale.US,"%.1f",size/1000000.0)+" MB\\n\\n"+details).setNegativeButton("لاحقًا",null).setPositiveButton("تنزيل وتثبيت",(d,w)->download(link,digest,size,code)).show();});\n        }catch(Exception e){runOnUiThread(()->{checking=false;if(manual)toast("تعذر التحقق من التحديث. تحقق من الإنترنت أو اطلبه من المالك.");});}}).start();\n    }\n    private void download(String link,String digest,long expected,int version){\n        if(downloading)return;downloading=true;ProgressDialog p=new ProgressDialog(this);p.setTitle("تنزيل التحديث");p.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);p.setMax(100);p.setCancelable(false);p.show();\n        new Thread(()->{File dir=new File(getCacheDir(),"updates");dir.mkdirs();File target=new File(dir,"helper-update.apk");try{\n            if(target.exists()&&!target.delete())throw new IOException();HttpsURLConnection c=connect(link);MessageDigest md=MessageDigest.getInstance("SHA-256");long total=0;int last=-1;\n            try(InputStream in=c.getInputStream();OutputStream out=new FileOutputStream(target)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1){total+=n;if(total>expected||total>200000000)throw new IOException("size");out.write(b,0,n);md.update(b,0,n);int percent=(int)(total*100/expected);if(percent!=last){last=percent;runOnUiThread(()->{if(active())p.setProgress(percent);});}}}finally{c.disconnect();}\n            if(total!=expected)throw new IOException("truncated");StringBuilder hex=new StringBuilder();for(byte b:md.digest())hex.append(String.format(java.util.Locale.US,"%02x",b&255));if(!digest.substring(7).equalsIgnoreCase(hex.toString()))throw new IOException("digest");\n            PackageManager pm=getPackageManager();PackageInfo archive=pm.getPackageArchiveInfo(target.getAbsolutePath(),PackageManager.GET_SIGNATURES);PackageInfo installed=pm.getPackageInfo(getPackageName(),PackageManager.GET_SIGNATURES);\n            if(archive==null||!getPackageName().equals(archive.packageName)||archive.versionCode!=version||archive.versionCode<=installed.versionCode||archive.signatures==null||!Arrays.equals(archive.signatures,installed.signatures))throw new IOException("signature or package");\n            runOnUiThread(()->{downloading=false;if(!active())return;p.dismiss();pendingApk=target;install(target);});\n        }catch(Exception e){target.delete();runOnUiThread(()->{downloading=false;if(!active())return;p.dismiss();toast("تعذر تنزيل التحديث أو التحقق من توقيعه. اطلب نسخة موقعة من المالك.");});}}).start();\n    }\n    private void install(File target){try{\n        if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){\n            new AlertDialog.Builder(this).setTitle("السماح بتثبيت التحديث").setMessage("اسمح بالتثبيت من هذا التطبيق في إعدادات Android، ثم ارجع. لن يتم التثبيت دون موافقتك.").setNegativeButton("لاحقًا",null).setPositiveButton("الإعدادات",(d,w)->{try{startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())),INSTALL_PERMISSION);}catch(Exception e){toast("افتح إعدادات تثبيت التطبيقات غير المعروفة يدويًا.");}}).show();return;}\n        Uri uri=FileProvider.getUriForFile(this,getPackageName()+".fileprovider",target);Intent i=new Intent(Intent.ACTION_VIEW);i.setDataAndType(uri,"application/vnd.android.package-archive");i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);startActivity(i);\n    }catch(Exception e){toast("تعذر فتح مثبت أندرويد.");}}\n}\n'
+          activity.write_text(source.replace('PACKAGE_NAME',package).replace('UPDATE_REPO',repo).replace('UPDATE_ASSET',asset).replace('VERSION_CODE',str(vc)))
+          gradle=Path('android/app/build.gradle')
+          s=gradle.read_text()
+          s,n=re.subn(r'(?m)^(\s*versionCode\s+)\d+',lambda m:m[1]+str(vc),s,count=1);assert n==1
+          s,n=re.subn(r'(?m)^(\s*versionName\s+)["\'][^"\']+["\']',lambda m:m[1]+json.dumps(version),s,count=1);assert n==1
           gradle.write_text(s)
+          manifest=Path('android/app/src/main/AndroidManifest.xml')
+          s=manifest.read_text()
+          if 'android.permission.REQUEST_INSTALL_PACKAGES' not in s:
+              s=s.replace('</manifest>','<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" /></manifest>')
+          manifest.write_text(s)
+          paths=Path('android/app/src/main/res/xml/file_paths.xml')
+          s=paths.read_text()
+          if 'helper_updates' not in s: s=s.replace('</paths>','<cache-path name="helper_updates" path="updates/" /></paths>')
+          paths.write_text(s)
           PY
       - name: Apply original launcher icon
         working-directory: .apk-build
@@ -141,19 +173,76 @@ jobs:
               else:
                   ImageOps.fit(image, size).save(f)
           PY
-      - name: Build signed debug APK for testing
+      - name: Build release APK
         working-directory: .apk-build/android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
-      - name: Collect APK and verify signature
+          ./gradlew --no-daemon assembleRelease
+      - name: Sign release with permanent key and verify
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
         run: |
+          set -eu
+          umask 077
+          keystore="$RUNNER_TEMP/helper-signing.p12"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$APK_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           mkdir -p output
-          cp .apk-build/android/app/build/outputs/apk/debug/app-debug.apk "output/HELPER_ACADEMY_V9_1_${EDITION}.apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "output/HELPER_ACADEMY_V9_1_${EDITION}.apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk="output/HELPER_ACADEMY_${EDITION}.apk"
+          "$tools/zipalign" -P 16 -f 4 .apk-build/android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias helper --ks-pass env:APK_KEYSTORE_PASSWORD --key-pass env:APK_KEYSTORE_PASSWORD --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose "$apk"
+          sha256sum "$apk"
+      - name: Inspect signed APK asset inventory
+        run: |
+          python3 - <<'PY2'
+          import os, zipfile, pathlib, re
+          apk = pathlib.Path('output') / ('HELPER_ACADEMY_'+os.environ['EDITION']+'.apk')
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              assert not any(re.search(r'keystore|signing.key|\.p12$|\.jks$|ha93-provision|ha93-shell', n, re.I) for n in names), 'Sensitive file in APK'
+              web_names = {n.removeprefix('assets/public/') for n in names if n.startswith('assets/public/') and not n.endswith('/')}
+              permitted = {'index.html','app.js','sw.js','manifest.webmanifest','ocr.html','icon-192.png','icon-512.png','icon-maskable.png','cordova.js','cordova_plugins.js'}
+              if os.environ['EDITION']=='ADMIN': permitted.add('unified-v93.json')
+              else: permitted.update({'academy-ai-worker.js','academy-music.mp3'})
+              assert all(n in permitted or re.fullmatch(r'v4-[a-zA-Z0-9_-]+\.webp',n) for n in web_names), 'Unexpected web asset in APK'
+              if os.environ['EDITION']=='ADMIN':
+                  index=z.read('assets/public/index.html')
+                  assert b'HA_UNIFIED_EDITION=true' in index and b'id="payload"' not in index, 'Owner setup included in APK'
+                  assert 'assets/public/unified-v93.json' in names
+          PY2
       - uses: actions/upload-artifact@v4
         with:
-          name: HELPER_ACADEMY_V9_1_${{ inputs.edition }}_APK
+          name: HELPER_ACADEMY_${{ inputs.edition }}_${{ inputs.version }}_APK
           path: output/*.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Publish signed update
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          set -eu
+          test -n "$GH_TOKEN" || { echo "Missing release publication token"; exit 1; }
+          repo="Marco8700/onestate-updates"
+          test "$(gh api "repos/$repo" --jq .private)" = false || { echo "Distribution repository must be public"; exit 1; }
+          tag="v$APP_VERSION"
+          apk="output/HELPER_ACADEMY_${EDITION}.apk"
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            echo "Release already exists. Use a new version, do not overwrite signed releases."
+            exit 1
+          fi
+          latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -n "$latest" ]; then
+            python3 - "$latest" "$tag" <<'PY2'
+          import re, sys
+          def v(t):
+              assert re.fullmatch(r'v[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}',t), 'Unexpected release tag'
+              return tuple(map(int,t[1:].split('.')))
+          assert v(sys.argv[2]) > v(sys.argv[1]), 'Version must increase'
+          PY2
+          fi
+          gh release create "$tag" "$apk" --repo "$repo" --title "HELPER ACADEMY $EDITION $APP_VERSION" --notes "$RELEASE_NOTES" --latest
