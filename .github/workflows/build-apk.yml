@@ -231,18 +231,30 @@ jobs:
           test "$(gh api "repos/$repo" --jq .private)" = false || { echo "Distribution repository must be public"; exit 1; }
           tag="v$APP_VERSION"
           apk="output/HELPER_ACADEMY_${EDITION}.apk"
-          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            echo "Release already exists. Use a new version, do not overwrite signed releases."
-            exit 1
-          fi
-          latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null || true)
-          if [ -n "$latest" ]; then
-            python3 - "$latest" "$tag" <<'PY2'
-          import re, sys
+          # List releases successfully even when this is the first publication.
+          release_list=$(mktemp)
+          trap 'rm -f "$release_list"' EXIT
+          gh api --paginate --slurp "repos/$repo/releases?per_page=100" > "$release_list"
+          python3 - "$release_list" "$tag" "$(basename "$apk")" <<'PY2'
+          import json, re, sys
+          filename, tag, asset_name = sys.argv[1:]
           def v(t):
-              assert re.fullmatch(r'v[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}',t), 'Unexpected release tag'
-              return tuple(map(int,t[1:].split('.')))
-          assert v(sys.argv[2]) > v(sys.argv[1]), 'Version must increase'
+              if not isinstance(t, str) or not re.fullmatch(r'v?[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}', t):
+                  return None
+              return tuple(map(int, t.removeprefix('v').split('.')))
+          current = v(tag)
+          assert current is not None, 'Invalid new version tag'
+          pages = json.load(open(filename, encoding='utf-8'))
+          assert isinstance(pages, list) and all(isinstance(p, list) for p in pages), 'Invalid release list'
+          for release in (r for page in pages for r in page):
+              previous = release['tag_name']
+              assert previous != tag, 'Release already exists; choose a new version'
+              if release.get('draft') or release.get('prerelease'):
+                  continue
+              old = v(previous)
+              if old is None:
+                  assert not any(a.get('name') == asset_name for a in release.get('assets', [])), 'Existing APK has an unrecognized release tag; review it before publishing'
+                  continue
+              assert current > old, 'Version must increase'
           PY2
-          fi
           gh release create "$tag" "$apk" --repo "$repo" --title "HELPER ACADEMY $EDITION $APP_VERSION" --notes "$RELEASE_NOTES" --latest
