@@ -1,0 +1,284 @@
+name: Build HELPER ACADEMY APK
+
+on:
+  push:
+    branches: [main]
+    paths: ['release-ready.txt']
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: 'Choose the edition matching this repository'
+        type: choice
+        options:
+          - PUBLIC
+        default: PUBLIC
+        required: true
+      version:
+        description: 'Version matching release tag vX.Y.Z'
+        type: string
+        default: '10.0.6'
+        required: true
+      publish:
+        description: 'Publish signed APK to update channel (after testing)'
+        type: boolean
+        default: false
+      notes:
+        description: 'Release notes'
+        type: string
+        default: 'Helper Academy update'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.repository == 'Marco8700/onestate-updates'
+    concurrency:
+      group: helper-public-build
+      cancel-in-progress: false
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    env:
+      EDITION: PUBLIC
+      APP_VERSION: ${{ inputs.version || '10.0.6' }}
+      REPO_PRIVATE: ${{ github.event.repository.private }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read and validate approved release version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY2'
+          import os, pathlib, re
+          if os.environ['EVENT_NAME'] == 'push':
+              version = pathlib.Path('release-ready.txt').read_text(encoding='utf-8-sig').strip()
+          else:
+              version = os.environ['APP_VERSION']
+          assert re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}', version), 'Invalid release version'
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write('APP_VERSION='+version+'\n')
+          PY2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Require permanent signing key
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$APK_KEYSTORE_BASE64" ] || [ -z "$APK_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Set APK_KEYSTORE_BASE64 and APK_KEYSTORE_PASSWORD in repository Actions secrets."
+            exit 1
+          fi
+      - name: Verify preinstalled Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --version
+          ls "$ANDROID_HOME/platforms"
+      - name: Prepare local web assets and Capacitor project
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, shutil, json, re
+          root = pathlib.Path.cwd()
+          forbidden = [p for p in root.rglob('*') if p.is_file() and '.git' not in p.parts and re.search(r'(?i)keystore|\.p12$|\.jks$|signing.key', p.name) and not p.name.endswith('.yml')]
+          assert not forbidden, 'Remove signing key files from repository working tree; keep signing secrets in Actions only.'
+          edition = os.environ['EDITION']
+          assert edition == 'PUBLIC'
+          assert re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}', os.environ['APP_VERSION']), 'Use a numeric version such as 9.2.0'
+          assert os.environ['REPO_PRIVATE'] == 'false', 'PUBLIC release repository must be public'
+          manifest = json.loads((root / 'manifest.webmanifest').read_text())
+          name = manifest.get('name', '').upper()
+          actual = 'EDITOR' if 'EDITOR' in name else 'ADMIN' if 'ADMIN' in name else 'PUBLIC'
+          assert actual == edition, 'Selected edition does not match manifest.webmanifest'
+          project = root / '.apk-build'
+          web = project / 'www'
+          web.mkdir(parents=True, exist_ok=True)
+          allowed = {'.html', '.js', '.css', '.json', '.webmanifest', '.png', '.webp', '.jpg', '.jpeg', '.svg', '.ico', '.mp3', '.ogg', '.wav', '.woff', '.woff2', '.ttf', '.mp4'}
+          for f in root.iterdir():
+              if f.is_file() and (f.name in {'index.html','app.js','sw.js','manifest.webmanifest','ocr.html','academy-ai-worker.js','academy-music.mp3','icon-192.png','icon-512.png','icon-maskable.png'} or re.fullmatch(r'v4-[a-zA-Z0-9_-]+\.webp',f.name)):
+                  shutil.copy2(f, web / f.name)
+          assert (web / 'index.html').is_file() and (web / 'icon-512.png').is_file()
+          # Native packages already contain their assets; do not install the PWA cache.
+          app = web / 'app.js'
+          if app.exists():
+              s = app.read_text()
+              s = s.replace("if('serviceWorker' in navigator", "if(!window.Capacitor?.isNativePlatform?.() && 'serviceWorker' in navigator")
+              app.write_text(s)
+          # Patch only the bundled HTML; repository/PWA files and vault data remain unchanged.
+          index = web / 'index.html'
+          html = index.read_text()
+          start = '// Browser back, forward and edge gesture. A native back and a touch event must not both pop.'
+          end = "paint();draw();route('home');"
+          native_js = "// Native APK navigation: Android owns back gestures; keep a logical page stack.\nconst haNativeRoute=route;\nlet haNativePages=[{key:'home',y:0}],haNativeLastBack=0;\nroute=function(k){\n if(k==='ai')k='guided';if(k==='quiz')k='academy';if(k==='narrator')k='sound';\n let current=haNativePages[haNativePages.length-1];current.y=window.scrollY||0;\n haNativeRoute(k);\n if(k==='home')haNativePages=[{key:'home',y:0}];\n else if(k!==current.key)haNativePages.push({key:k,y:0});\n};setMode=route;\nwindow.helperNativeBack=function(){\n let now=Date.now();if(now-haNativeLastBack<220)return true;haNativeLastBack=now;\n let dialogs=document.querySelectorAll('dialog[open]');\n if(dialogs.length){dialogs[dialogs.length-1].close();return true;}\n if(haNativePages.length>1){haNativePages.pop();let prev=haNativePages[haNativePages.length-1];haNativeRoute(prev.key);requestAnimationFrame(()=>window.scrollTo(0,prev.y));return true;}\n // At the home screen stay in the app; do not finish the Android activity.\n return true;\n};\nif(window.parent!==window)window.addEventListener('message',e=>{\n if(e.source===window.parent&&e.data?.type==='helperNativeBack')window.helperNativeBack();\n});\n\n"
+          outer_js = "window.helperNativeBack=function(){\n let dialogs=document.querySelectorAll('dialog[open]');\n if(dialogs.length){dialogs[dialogs.length-1].close();return true;}\n if(!$('workspace').hidden)$('app').contentWindow.postMessage({type:'helperNativeBack'},'*');\n return true;\n};\n"
+          a = html.index(start)
+          b = html.index('// HA V10: representative Arabic RP dialects', a) if '// HA V10: representative Arabic RP dialects' in html[a:] else html.index(end, a)
+          html = html[:a] + native_js + html[b:]
+          button = '<button type="button" onclick="window.HelperUpdates&amp;&amp;window.HelperUpdates.check()">البحث عن تحديث • '+os.environ['APP_VERSION']+'</button>'
+          assert html.count('<button id="reloadApp"') == 1, 'Missing update button anchor'
+          html=html.replace('<button id="reloadApp"',button+'<button id="reloadApp"',1)
+          index.write_text(html)
+          app_id = {'PUBLIC':'com.helperacademy.player','ADMIN':'com.helperacademy.owner','EDITOR':'com.helperacademy.editor'}[edition]
+          app_name = {'PUBLIC':'HELPER ACADEMY','ADMIN':'ACADEMY OWNER','EDITOR':'ACADEMY EDITOR'}[edition]
+          config = {'appId': app_id, 'appName': app_name, 'webDir': 'www', 'server': {'hostname': 'localhost', 'androidScheme': 'https'}}
+          (project / 'capacitor.config.json').write_text(json.dumps(config))
+          package = {'name': 'helper-academy-' + edition.lower(), 'version': os.environ['APP_VERSION'], 'private': True, 'dependencies': {'@capacitor/core': '8.6.3', '@capacitor/android': '8.6.3'}, 'devDependencies': {'@capacitor/cli': '8.6.3'}}
+          (project / 'package.json').write_text(json.dumps(package))
+          PY
+      - name: Generate Android project
+        working-directory: .apk-build
+        run: |
+          npm install --no-audit --no-fund
+          npx cap add android
+          npx cap sync android
+      - name: Enable immersive status bar and native back navigation
+        working-directory: .apk-build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, re, os
+          package = json.loads(Path('capacitor.config.json').read_text())['appId']
+          activity = Path('android/app/src/main/java') / Path(*package.split('.')) / 'MainActivity.java'
+          assert activity.is_file(), 'Generated Android activity not found'
+          version = os.environ['APP_VERSION']
+          a,b,c=map(int,version.split('.'))
+          vc=a*10000+b*100+c
+          assert vc>0
+          repo = 'Marco8700/onestate-updates'
+          assert not repo or re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+          asset='HELPER_ACADEMY_'+os.environ['EDITION']+'.apk'
+          source = 'package PACKAGE_NAME;\n\nimport android.app.AlertDialog;\nimport android.app.ProgressDialog;\nimport android.app.PendingIntent;\nimport android.content.BroadcastReceiver;\nimport android.content.Context;\nimport android.content.SharedPreferences;\nimport android.content.pm.PackageInstaller;\nimport java.lang.ref.WeakReference;\nimport android.content.Intent;\nimport android.content.pm.PackageInfo;\nimport android.content.pm.PackageManager;\nimport android.net.Uri;\nimport android.os.Bundle;\nimport android.os.Build;\nimport android.provider.Settings;\nimport android.webkit.JavascriptInterface;\nimport android.widget.Toast;\nimport androidx.activity.OnBackPressedCallback;\nimport androidx.core.content.FileProvider;\nimport androidx.core.view.WindowCompat;\nimport androidx.core.view.WindowInsetsCompat;\nimport androidx.core.view.WindowInsetsControllerCompat;\nimport com.getcapacitor.BridgeActivity;\nimport java.io.*;\nimport java.net.URL;\nimport javax.net.ssl.HttpsURLConnection;\nimport java.nio.charset.StandardCharsets;\nimport java.security.MessageDigest;\nimport java.util.Arrays;\nimport org.json.*;\n\npublic class MainActivity extends BridgeActivity {\n    private static final String REPO = "UPDATE_REPO";\n    private static final String ASSET = "UPDATE_ASSET";\n    private static final int VERSION = VERSION_CODE;\n    private static final int SAVE_FILE = 921, INSTALL_PERMISSION = 922, EXPORT_APK = 923;\n    private String pendingSave;\n    private File pendingApk;\n    private int installSession = -1;\n    private static WeakReference<MainActivity> current = new WeakReference<>(null);\n    private volatile boolean staging = false;\n    private Intent confirmation;\n    private File exportApk;\n    private boolean recoveryShowing = false;\n    private static final String INSTALL_STATUS = "helper.install.STATUS";\n    private SharedPreferences updatePrefs(){return getSharedPreferences("helper_update_install",MODE_PRIVATE);}\n    private void rememberApk(File f){pendingApk=f;updatePrefs().edit().putString("apk",f.getName()).apply();}\n    private void rememberSession(int id){installSession=id;updatePrefs().edit().putInt("session",id).apply();}\n    private void restoreInstall(){\n        String name=updatePrefs().getString("apk","");\n        if(name.matches("helper-update-[a-zA-Z0-9_-]+\\\\.apk")){\n            File f=new File(new File(getCacheDir(),"updates"),name);\n            if(f.isFile()){\n                PackageInfo info=getPackageManager().getPackageArchiveInfo(f.getAbsolutePath(),0);\n                if(info!=null&&info.versionCode>VERSION)pendingApk=f;\n                else {f.delete();updatePrefs().edit().remove("apk").apply();}\n            }\n        }\n        installSession=updatePrefs().getInt("session",-1);\n        if(installSession>=0 && getPackageManager().getPackageInstaller().getSessionInfo(installSession)==null)rememberSession(-1);\n        installing=installSession>=0;\n    }\n    private boolean checking = false, downloading = false, prompting = false, installing = false;\n    private volatile boolean cancelDownload = false;\n    private volatile HttpsURLConnection downloadConnection;\n    private ProgressDialog downloadDialog;\n    private final android.os.Handler updateHandler = new android.os.Handler(android.os.Looper.getMainLooper());\n    private Runnable deadline;\n    private void clearPending(){File old=pendingApk;pendingApk=null;updatePrefs().edit().remove("apk").apply();if(old!=null)old.delete();}\n    private void dismissDownload(){if(downloadDialog!=null){downloadDialog.dismiss();downloadDialog=null;}if(deadline!=null){updateHandler.removeCallbacks(deadline);deadline=null;}}\n    private void cancelCurrentDownload(){cancelDownload=true;dismissDownload(); HttpsURLConnection c=downloadConnection;if(c!=null)new Thread(c::disconnect).start();if(active())toast("تم إلغاء التنزيل؛ يمكنك إعادة المحاولة بعد انتهاء العملية الحالية.");}\n    @Override public void onDestroy(){cancelDownload=true;dismissDownload();HttpsURLConnection c=downloadConnection;if(c!=null)new Thread(c::disconnect).start();super.onDestroy();}\n\n    private long lastAutomaticCheck = -900000L;\n\n    @Override public void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n        current=new WeakReference<>(this);restoreInstall();\n        File dir=new File(getCacheDir(),"updates");File[] stale=dir.listFiles();if(stale!=null)for(File f:stale)if(f.isFile()&&!f.equals(pendingApk)&&f.lastModified()<System.currentTimeMillis()-86400000L)f.delete();\n        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {\n            @Override public void handleOnBackPressed() {\n                if (getBridge()!=null && getBridge().getWebView()!=null)\n                    getBridge().getWebView().evaluateJavascript("if(typeof window.helperNativeBack===\'function\'){window.helperNativeBack();}", null);\n            }\n        });\n        if (getBridge()!=null && getBridge().getWebView()!=null) {\n            getBridge().getWebView().addJavascriptInterface(new Object(){\n                @JavascriptInterface public void check(){runOnUiThread(()->checkUpdates(true));}\n            },"HelperUpdates");\n            getBridge().getWebView().addJavascriptInterface(new Object(){\n                @JavascriptInterface public void save(String data,String name){\n                    if(data==null||data.length()>80000000)return;\n                    runOnUiThread(()->saveDocument(data,name));\n                }\n            },"HelperFiles");\n        }\n        hideStatusBar();\n        \n    }\n    private void hideStatusBar(){\n        WindowInsetsControllerCompat c=WindowCompat.getInsetsController(getWindow(),getWindow().getDecorView());\n        c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);\n        c.hide(WindowInsetsCompat.Type.statusBars());\n    }\n    @Override public void onResume(){super.onResume();hideStatusBar();getWindow().getDecorView().postDelayed(()->{if(active() && hasWindowFocus())checkUpdates(false);},2000);}\n    @Override public void onWindowFocusChanged(boolean hasFocus){super.onWindowFocusChanged(hasFocus);if(hasFocus){hideStatusBar();openConfirmation();getWindow().getDecorView().postDelayed(()->{if(active() && hasWindowFocus())checkUpdates(false);},2000);}}\n    private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}\n    private boolean active(){return !isFinishing()&&!isDestroyed();}\n    private void saveDocument(String data,String name){\n        if(pendingSave!=null){toast("توجد عملية حفظ جارية.");return;}\n        pendingSave=data;\n        Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("application/json");\n        i.putExtra(Intent.EXTRA_TITLE,(name==null?"HELPER_BACKUP.json":name.replaceAll("[/\\\\\\\\]","_")));\n        try{startActivityForResult(i,SAVE_FILE);}catch(Exception e){pendingSave=null;toast("تعذر فتح نافذة حفظ الملف.");}\n    }\n    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){\n        super.onActivityResult(requestCode,resultCode,data);\n        if(requestCode==SAVE_FILE){String value=pendingSave;pendingSave=null;if(resultCode==RESULT_OK&&data!=null&&data.getData()!=null&&value!=null){Uri uri=data.getData();new Thread(()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"w")){if(out==null)throw new IOException();out.write(value.getBytes(StandardCharsets.UTF_8));runOnUiThread(()->toast("تم حفظ الملف المشفر."));}catch(Exception e){runOnUiThread(()->toast("تعذر حفظ الملف."));}}).start();}}\n        if(requestCode==INSTALL_PERMISSION){installing=false;if(pendingApk!=null){if(Build.VERSION.SDK_INT<26||getPackageManager().canRequestPackageInstalls())install(pendingApk);else {clearPending();toast("لم يُسمح بالتثبيت؛ يمكنك المحاولة لاحقًا.");}}}\n        if(requestCode==EXPORT_APK){File f=exportApk;exportApk=null;if(resultCode==RESULT_OK&&data!=null&&data.getData()!=null&&f!=null){Uri uri=data.getData();new Thread(()->{try(InputStream in=new FileInputStream(f);OutputStream out=getContentResolver().openOutputStream(uri,"w")){if(out==null)throw new IOException();byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)out.write(b,0,n);runOnUiThread(()->toast("تم حفظ APK. افتحه من مدير الملفات وثبّته بعد إغلاق التطبيق."));}catch(Exception e){runOnUiThread(()->toast("تعذر حفظ APK."));}}).start();}}\n    }\n    private static int versionCode(String tag){\n        if(!tag.matches("v?[0-9]{1,3}\\\\.[0-9]{1,2}\\\\.[0-9]{1,2}"))return -1;\n        String[] parts=tag.replaceFirst("^v","").split("\\\\.");\n        return Integer.parseInt(parts[0])*10000+Integer.parseInt(parts[1])*100+Integer.parseInt(parts[2]);\n    }\n    private static HttpsURLConnection connect(String address)throws Exception{\n        HttpsURLConnection c=(HttpsURLConnection)new URL(address).openConnection();c.setConnectTimeout(15000);c.setReadTimeout(30000);c.setRequestProperty("User-Agent","HelperAcademy-Android");return c;\n    }\n    private void checkUpdates(boolean manual){\n        if(REPO.isEmpty()){if(manual)toast("هذه النسخة خاصة. اطلب التحديث الموقع من المالك.");return;}\n        if(manual && active() && !staging && !downloading && !checking && !prompting && (installing || pendingApk!=null)){showRecovery("يوجد تحديث تم تنزيله سابقًا.");return;}\n        if(checking||downloading||prompting||installing||pendingApk!=null||!active()){if(manual&&active())toast("توجد عملية تحديث جارية بالفعل.");return;}\n        long now=android.os.SystemClock.elapsedRealtime();\n        if(!manual && now-lastAutomaticCheck<900000L)return;\n        lastAutomaticCheck=now;checking=true;\n        new Thread(()->{try{\n            HttpsURLConnection c=connect("https://api.github.com/repos/"+REPO+"/releases/latest");c.setRequestProperty("Accept","application/vnd.github+json");\n            int status=c.getResponseCode();if(status==404){c.disconnect();runOnUiThread(()->{checking=false;if(manual)toast("لا يوجد إصدار منشور متاح حاليًا.");});return;}\n            if(status!=200){c.disconnect();throw new IOException("HTTP "+status);}\n            ByteArrayOutputStream buf=new ByteArrayOutputStream();try(InputStream in=c.getInputStream()){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1){if(buf.size()+n>1000000)throw new IOException();buf.write(b,0,n);}}finally{c.disconnect();}\n            JSONObject release=new JSONObject(buf.toString("UTF-8"));String tag=release.getString("tag_name");int code=versionCode(tag);\n            if(code<0)throw new IOException("invalid version");\n            if(code<=VERSION){runOnUiThread(()->{checking=false;if(manual)toast("أنت تستخدم أحدث إصدار منشور.");});return;}\n            JSONArray assets=release.getJSONArray("assets");JSONObject asset=null;for(int j=0;j<assets.length();j++){JSONObject a=assets.getJSONObject(j);if(ASSET.equals(a.optString("name"))){asset=a;break;}}\n            if(asset==null)throw new IOException("asset");\n            String link=asset.getString("browser_download_url"),digest=asset.optString("digest","");long size=asset.getLong("size");\n            if(!link.equals("https://github.com/"+REPO+"/releases/download/"+tag+"/"+ASSET)||!digest.matches("sha256:[a-fA-F0-9]{64}")||size<=0||size>200000000)throw new IOException("invalid asset");\n            String notes=release.optString("body","");if(notes.length()>1200)notes=notes.substring(0,1200)+"…";\n            final String details=notes;\n            runOnUiThread(()->{checking=false;if(!active()||prompting||installing||downloading)return;prompting=true;AlertDialog dialog=new AlertDialog.Builder(this).setTitle("يتوفر تحديث "+tag).setMessage("الحجم: "+String.format(java.util.Locale.US,"%.1f",size/1000000.0)+" MB\\n\\n"+details).setNegativeButton("لاحقًا",null).setPositiveButton("تنزيل وتثبيت",(d,w)->download(link,digest,size,code)).create();dialog.setOnDismissListener(d->prompting=false);dialog.show();});\n        }catch(Exception e){runOnUiThread(()->{checking=false;if(manual)toast("تعذر التحقق من التحديث. تحقق من الإنترنت أو اطلبه من المالك.");});}}).start();\n    }\n    private void download(String link,String digest,long expected,int version){\n        if(downloading||installing||!active())return;clearPending();downloading=true;cancelDownload=false;\n        ProgressDialog p=new ProgressDialog(this);downloadDialog=p;p.setTitle("تنزيل التحديث");p.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);p.setMax(100);p.setCancelable(true);p.setCanceledOnTouchOutside(false);p.setOnCancelListener(d->cancelCurrentDownload());p.setButton(ProgressDialog.BUTTON_NEGATIVE,"إلغاء",(d,w)->cancelCurrentDownload());p.show();\n        deadline=()->{if(downloading)cancelCurrentDownload();};updateHandler.postDelayed(deadline,300000L);\n        new Thread(()->{File target=null;try{\n            File dir=new File(getCacheDir(),"updates");if(!dir.exists()&&!dir.mkdirs())throw new IOException("cache");\n            target=File.createTempFile("helper-update-",".apk",dir);\n            if(dir.getUsableSpace()<expected+10000000L)throw new IOException("space");\n            HttpsURLConnection c=connect(link);downloadConnection=c;MessageDigest md=MessageDigest.getInstance("SHA-256");long total=0;int last=-1;\n            try{if(cancelDownload)throw new InterruptedIOException();if(c.getResponseCode()!=200)throw new IOException("HTTP");try(InputStream in=c.getInputStream();OutputStream out=new BufferedOutputStream(new FileOutputStream(target))){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1){if(cancelDownload)throw new InterruptedIOException();total+=n;if(total>expected||total>200000000)throw new IOException("size");out.write(b,0,n);md.update(b,0,n);int percent=(int)(total*100/expected);if(percent!=last){last=percent;runOnUiThread(()->{if(active()&&downloadDialog==p&&!cancelDownload)p.setProgress(percent);});}}}}finally{downloadConnection=null;c.disconnect();}\n            if(cancelDownload)throw new InterruptedIOException();if(total!=expected)throw new IOException("truncated");StringBuilder hex=new StringBuilder();for(byte b:md.digest())hex.append(String.format(java.util.Locale.US,"%02x",b&255));if(!digest.substring(7).equalsIgnoreCase(hex.toString()))throw new IOException("digest");\n            PackageManager pm=getPackageManager();PackageInfo archive=pm.getPackageArchiveInfo(target.getAbsolutePath(),PackageManager.GET_SIGNATURES);PackageInfo installed=pm.getPackageInfo(getPackageName(),PackageManager.GET_SIGNATURES);\n            if(archive==null||!getPackageName().equals(archive.packageName)||archive.versionCode!=version||archive.versionCode<=installed.versionCode||archive.signatures==null||!Arrays.equals(archive.signatures,installed.signatures))throw new IOException("signature or package");\n            final File ready=target;runOnUiThread(()->{downloading=false;dismissDownload();if(!active()||cancelDownload){ready.delete();return;}rememberApk(ready);install(ready);});\n        }catch(Exception e){if(target!=null)target.delete();runOnUiThread(()->{downloading=false;dismissDownload();if(active()&&!cancelDownload)toast("تعذر التنزيل أو التحقق من التحديث. تحقق من الإنترنت والمساحة ثم أعد المحاولة.");});}}).start();\n    }\n    private void install(File target){if(!active()||installing)return;try{\n        if(target==null||!target.isFile())throw new IOException("missing APK");installing=true;\n        if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){\n            AlertDialog permission=new AlertDialog.Builder(this).setTitle("السماح بتثبيت التحديث").setMessage("اسمح بالتثبيت من هذا التطبيق في إعدادات Android، ثم ارجع. لن يتم التثبيت دون موافقتك.").setNegativeButton("لاحقًا",(d,w)->{installing=false;}).setPositiveButton("الإعدادات",(d,w)->{try{startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())),INSTALL_PERMISSION);}catch(Exception e){installing=false;toast("افتح إعدادات تثبيت التطبيقات غير المعروفة يدويًا.");}}).create();permission.setOnCancelListener(d->{installing=false;});permission.show();return;}\n        stageInstall(target);\n    }catch(Exception e){installing=false;toast("تعذر بدء التثبيت؛ اضغط البحث عن تحديث لإعادة المحاولة.");}}\n    private void stageInstall(File target){\n        staging=true;\n        new Thread(()->{\n            PackageInstaller pi=getPackageManager().getPackageInstaller();\n            int id=-1;\n            try{\n                PackageManager pm=getPackageManager();\n                PackageInfo archive=pm.getPackageArchiveInfo(target.getAbsolutePath(),PackageManager.GET_SIGNATURES);\n                PackageInfo installed=pm.getPackageInfo(getPackageName(),PackageManager.GET_SIGNATURES);\n                if(archive==null||!getPackageName().equals(archive.packageName)||archive.versionCode<=installed.versionCode||archive.signatures==null||!Arrays.equals(archive.signatures,installed.signatures))throw new IOException("invalid APK");\n                PackageInstaller.SessionParams params=new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);\n                params.setAppPackageName(getPackageName());params.setSize(target.length());\n                if(Build.VERSION.SDK_INT>=31)params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);\n                id=pi.createSession(params);\n                try(PackageInstaller.Session session=pi.openSession(id)){\n                    try(InputStream in=new FileInputStream(target);OutputStream out=session.openWrite("base.apk",0,target.length())){\n                        byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)out.write(b,0,n);session.fsync(out);\n                    }\n                    final int sid=id;\n                    // Commit on the UI thread after staging, so the session is tracked before any callback.\n                    // Keep the session open until the commit below completes on this worker.\n                    Intent status=new Intent(this,InstallStatusReceiver.class).setAction(INSTALL_STATUS).putExtra("helper_session",sid);\n                    PendingIntent callback=PendingIntent.getBroadcast(this,sid,status,PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0));\n                    updatePrefs().edit().putInt("session",sid).commit();\n                    runOnUiThread(()->{installSession=sid;staging=false;installing=true;});\n                    session.commit(callback.getIntentSender());\n                }\n            }catch(Exception e){if(id>=0)try{pi.abandonSession(id);}catch(Exception ignored){};\n                runOnUiThread(()->{staging=false;installing=false;rememberSession(-1);if(active())showRecovery("تعذر تجهيز جلسة التثبيت. يمكنك إعادة المحاولة أو حفظ الملف.");});}\n        }).start();\n    }\n    public static class InstallStatusReceiver extends BroadcastReceiver{\n        @Override public void onReceive(Context context,Intent intent){\n            if(!INSTALL_STATUS.equals(intent.getAction()))return;\n            int id=intent.getIntExtra("helper_session",-1);\n            SharedPreferences p=context.getSharedPreferences("helper_update_install",Context.MODE_PRIVATE);\n            if(id<0||id!=p.getInt("session",-1))return;\n            int status=intent.getIntExtra(PackageInstaller.EXTRA_STATUS,PackageInstaller.STATUS_FAILURE);\n            MainActivity a=current.get();\n            if(status==PackageInstaller.STATUS_PENDING_USER_ACTION){\n                Intent next=intent.getParcelableExtra(Intent.EXTRA_INTENT);\n                if(a!=null&&a.active()){a.confirmation=next;a.installSession=id;a.staging=false;a.installing=true;a.openConfirmation();}\n                return;\n            }\n            p.edit().remove("session").apply();\n            if(status==PackageInstaller.STATUS_SUCCESS){\n                String name=p.getString("apk","");\n                if(name.matches("helper-update-[a-zA-Z0-9_-]+\\\\.apk"))new File(new File(context.getCacheDir(),"updates"),name).delete();\n                p.edit().remove("apk").apply();\n            }\n            if(a!=null&&a.active()){\n                a.installSession=-1;a.staging=false;a.installing=false;a.confirmation=null;\n                if(status==PackageInstaller.STATUS_SUCCESS){a.clearPending();a.toast("تم تثبيت التحديث.");}\n                else a.showRecovery("لم يكتمل التثبيت (رمز Android: "+status+"). يمكنك إعادة المحاولة أو حفظ الملف.");\n            }\n        }\n    }\n    private void openConfirmation(){\n        if(confirmation==null||!active()||!hasWindowFocus())return;\n        Intent next=confirmation;confirmation=null;\n        try{startActivity(next);}catch(Exception e){showRecovery("تعذر فتح نافذة تأكيد التثبيت.");}\n    }\n    private boolean abandonCurrent(){\n        if(staging)return false;\n        if(installSession>=0){try{PackageInstaller pi=getPackageManager().getPackageInstaller();if(pi.getSessionInfo(installSession)!=null)pi.abandonSession(installSession);}catch(Exception e){toast("تعذر إلغاء جلسة Android الحالية. أغلق مثبت النظام ثم أعد المحاولة.");return false;}}\n        rememberSession(-1);installing=false;confirmation=null;return true;\n    }\n    private void showRecovery(String message){\n        if(!active()||recoveryShowing||staging)return;\n        recoveryShowing=true;\n        AlertDialog d=new AlertDialog.Builder(this).setTitle("استئناف التحديث").setMessage(message+"\\nإذا كان مثبت Android مفتوحًا، أغلقه قبل إعادة المحاولة.")\n          .setPositiveButton("إعادة التثبيت",(x,w)->{if(abandonCurrent()){if(pendingApk!=null&&pendingApk.isFile())install(pendingApk);else {clearPending();checkUpdates(true);}}})\n          .setNeutralButton("حفظ APK",(x,w)->{if(abandonCurrent())exportVerifiedApk();})\n          .setNegativeButton("إلغاء الجلسة",(x,w)->{if(abandonCurrent())clearPending();}).create();\n        d.setOnDismissListener(x->recoveryShowing=false);d.show();\n    }\n    private void exportVerifiedApk(){\n        if(pendingApk==null||!pendingApk.isFile()){clearPending();toast("لا يوجد ملف محفوظ؛ ابحث عن التحديث مجددًا.");return;}\n        exportApk=pendingApk;\n        Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/vnd.android.package-archive").putExtra(Intent.EXTRA_TITLE,ASSET);\n        try{startActivityForResult(i,EXPORT_APK);}catch(Exception e){exportApk=null;toast("تعذر فتح نافذة حفظ APK.");}\n    }\n}\n'
+          activity.write_text(source.replace('PACKAGE_NAME',package).replace('UPDATE_REPO',repo).replace('UPDATE_ASSET',asset).replace('VERSION_CODE',str(vc)))
+          gradle=Path('android/app/build.gradle')
+          s=gradle.read_text()
+          s,n=re.subn(r'(?m)^(\s*versionCode\s+)\d+',lambda m:m[1]+str(vc),s,count=1);assert n==1
+          s,n=re.subn(r'(?m)^(\s*versionName\s+)["\'][^"\']+["\']',lambda m:m[1]+json.dumps(version),s,count=1);assert n==1
+          gradle.write_text(s)
+          manifest=Path('android/app/src/main/AndroidManifest.xml')
+          s=manifest.read_text()
+          if 'android.permission.REQUEST_INSTALL_PACKAGES' not in s:
+              s=s.replace('</manifest>','<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" /></manifest>')
+          if 'MainActivity$InstallStatusReceiver' not in s:
+              assert '</application>' in s
+              s=s.replace('</application>','<receiver android:name="'+package+'.MainActivity$InstallStatusReceiver" android:exported="false" /></application>')
+          manifest.write_text(s)
+          paths=Path('android/app/src/main/res/xml/file_paths.xml')
+          s=paths.read_text()
+          if 'helper_updates' not in s: s=s.replace('</paths>','<cache-path name="helper_updates" path="updates/" /></paths>')
+          paths.write_text(s)
+          PY
+      - name: Apply original launcher icon
+        working-directory: .apk-build
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-venv"
+          "$RUNNER_TEMP/icon-venv/bin/python" -m pip install Pillow
+          "$RUNNER_TEMP/icon-venv/bin/python" - <<'PY'
+          from PIL import Image, ImageOps
+          from pathlib import Path
+          image = Image.open('www/icon-512.png').convert('RGBA')
+          for f in Path('android/app/src/main/res').glob('mipmap*/*.png'):
+              if f.stem not in ('ic_launcher', 'ic_launcher_round', 'ic_launcher_foreground'):
+                  continue
+              with Image.open(f) as old:
+                  size = old.size
+              if f.stem == 'ic_launcher_foreground':
+                  fg = Image.new('RGBA', size, (0,0,0,0))
+                  inner = ImageOps.contain(image, tuple(max(1, int(n*.62)) for n in size))
+                  fg.paste(inner, ((size[0]-inner.width)//2,(size[1]-inner.height)//2), inner)
+                  fg.save(f)
+              else:
+                  ImageOps.fit(image, size).save(f)
+          PY
+      - name: Build release APK
+        working-directory: .apk-build/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+      - name: Sign release with permanent key and verify
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          keystore="$RUNNER_TEMP/helper-signing.p12"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$APK_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          mkdir -p output
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk="output/HELPER_ACADEMY_${EDITION}.apk"
+          "$tools/zipalign" -P 16 -f 4 .apk-build/android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias helper --ks-pass env:APK_KEYSTORE_PASSWORD --key-pass env:APK_KEYSTORE_PASSWORD --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose "$apk"
+          sha256sum "$apk"
+      - name: Inspect signed APK asset inventory
+        run: |
+          python3 - <<'PY2'
+          import os, zipfile, pathlib, re
+          apk = pathlib.Path('output') / ('HELPER_ACADEMY_'+os.environ['EDITION']+'.apk')
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              assert not any(re.search(r'keystore|signing.key|\.p12$|\.jks$|ha93-provision|ha93-shell', n, re.I) for n in names), 'Sensitive file in APK'
+              web_names = {n.removeprefix('assets/public/') for n in names if n.startswith('assets/public/') and not n.endswith('/')}
+              permitted = {'index.html','app.js','sw.js','manifest.webmanifest','ocr.html','icon-192.png','icon-512.png','icon-maskable.png','cordova.js','cordova_plugins.js'}
+              if os.environ['EDITION']=='ADMIN': permitted.add('unified-v93.json')
+              else: permitted.update({'academy-ai-worker.js','academy-music.mp3'})
+              assert all(n in permitted or re.fullmatch(r'v4-[a-zA-Z0-9_-]+\.webp',n) for n in web_names), 'Unexpected web asset in APK'
+              if os.environ['EDITION']=='ADMIN':
+                  index=z.read('assets/public/index.html')
+                  assert b'HA_UNIFIED_EDITION=true' in index and b'id="payload"' not in index, 'Owner setup included in APK'
+                  assert 'assets/public/unified-v93.json' in names
+          PY2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HELPER_ACADEMY_${{ env.EDITION }}_${{ env.APP_VERSION }}_APK
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish signed update
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.notes || 'Approved Helper Academy update' }}
+        run: |
+          set -eu
+          test -n "$GH_TOKEN" || { echo "Missing release publication token"; exit 1; }
+          repo="Marco8700/onestate-updates"
+          test "$(gh api "repos/$repo" --jq .private)" = false || { echo "Distribution repository must be public"; exit 1; }
+          tag="v$APP_VERSION"
+          apk="output/HELPER_ACADEMY_${EDITION}.apk"
+          # List releases successfully even when this is the first publication.
+          release_list=$(mktemp)
+          trap 'rm -f "$release_list"' EXIT
+          gh api --paginate --slurp "repos/$repo/releases?per_page=100" > "$release_list"
+          python3 - "$release_list" "$tag" "$(basename "$apk")" <<'PY2'
+          import json, re, sys
+          filename, tag, asset_name = sys.argv[1:]
+          def v(t):
+              if not isinstance(t, str) or not re.fullmatch(r'v?[0-9]{1,3}\.[0-9]{1,2}\.[0-9]{1,2}', t):
+                  return None
+              return tuple(map(int, t.removeprefix('v').split('.')))
+          current = v(tag)
+          assert current is not None, 'Invalid new version tag'
+          pages = json.load(open(filename, encoding='utf-8'))
+          assert isinstance(pages, list) and all(isinstance(p, list) for p in pages), 'Invalid release list'
+          for release in (r for page in pages for r in page):
+              previous = release['tag_name']
+              assert previous != tag, 'Release already exists; choose a new version'
+              if release.get('draft') or release.get('prerelease'):
+                  continue
+              old = v(previous)
+              if old is None:
+                  assert not any(a.get('name') == asset_name for a in release.get('assets', [])), 'Existing APK has an unrecognized release tag; review it before publishing'
+                  continue
+              assert current > old, 'Version must increase'
+          PY2
+          gh release create "$tag" "$apk" --repo "$repo" --title "HELPER ACADEMY $EDITION $APP_VERSION" --notes "$RELEASE_NOTES" --latest
